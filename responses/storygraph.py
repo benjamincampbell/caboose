@@ -11,13 +11,34 @@ logger = logging.getLogger("log")
 
 UA = "Mozilla/5.0 (compatible; caboose-irc-bot)"
 
-# matches /books/<uuid>, /review/<uuid>, /book/<slug>, /booksearch?book_id=<uuid>
+# matches /books/<uuid>, /book/<uuid>, /booksearch?book_id=<uuid>
+# (/review/<uuid> is deliberately excluded: that UUID identifies the review,
+# not the book.)
 SG_ID_RE = re.compile(
-    r"(?:/books|/review)/([a-f0-9\-]{36})"
-    r"|book_id=([a-f0-9\-]{36})"
-    r"|/book/([a-f0-9\-]{36})",
+    r"/books?/([a-f0-9\-]{36})"
+    r"|book_id=([a-f0-9\-]{36})",
     re.IGNORECASE,
 )
+
+# Text nodes inside these elements are never award text (and <title> is
+# handled separately).
+_SKIP_TEXT_TAGS = {"script", "style", "noscript", "head", "title", "svg", "nav", "a", "button"}
+
+_AWARD_RE = re.compile(
+    r"\b(?:awards?|winner|won|nominee|nominated|longlist(?:ed)?|shortlist(?:ed)?)\b",
+    re.IGNORECASE,
+)
+_AWARD_MAX_LEN = 120
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _irc_safe(text):
+    """Strip control chars (CR/LF especially) and collapse whitespace so
+    scraped text can't break out of a single PRIVMSG."""
+    if not text:
+        return text
+    return " ".join(_CONTROL_RE.sub(" ", text).split())
 
 
 def _extract_book_id(page):
@@ -29,33 +50,69 @@ def _extract_book_id(page):
 
 
 class _MetaParser(HTMLParser):
-    """Grab <title> and og:/twitter: meta tags from an HTML page."""
+    """Grab the document <title>, og:/twitter: meta tags, and visible text
+    nodes from an HTML page."""
 
     def __init__(self):
         super().__init__()
         self.title = None
         self.meta = {}
+        self.text_nodes = []
         self._in_title = False
+        self._title_done = False
+        self._skip_depth = {}
+
+    def _skipping(self, tag=None):
+        if tag is not None:
+            return self._skip_depth.get(tag, 0) > 0
+        return any(self._skip_depth.values())
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "title":
+        if tag == "title" and not self._title_done and not self._skipping("svg"):
+            # only the first document title; <title> inside inline SVG icons
+            # is an icon label, not the page title
             self._in_title = True
         elif tag == "meta":
             key = attrs.get("property") or attrs.get("name")
             content = attrs.get("content")
             if key and content:
                 key = key.lower()
-                if key.startswith("og:") or key.startswith("twitter:") or key in ("title", "description"):
+                if key.startswith("og:") or key.startswith("twitter:") or key in ("title", "description", "author"):
                     self.meta[key] = content
+        if tag in _SKIP_TEXT_TAGS:
+            self._skip_depth[tag] = self._skip_depth.get(tag, 0) + 1
 
     def handle_endtag(self, tag):
-        if tag == "title":
+        if tag == "title" and self._in_title:
             self._in_title = False
+            self._title_done = True
+        if tag in _SKIP_TEXT_TAGS and self._skip_depth.get(tag, 0) > 0:
+            self._skip_depth[tag] -= 1
 
     def handle_data(self, data):
-        if self._in_title and data:
-            self.title = (self.title or "") + data
+        if self._in_title:
+            if data:
+                self.title = (self.title or "") + data
+            return
+        if not self._skipping():
+            text = " ".join(data.split())
+            if text:
+                self.text_nodes.append(text)
+
+
+def _find_awards(text_nodes, limit=5):
+    """Award/nomination lines from visible text nodes only (not attributes,
+    scripts, nav links or meta descriptions)."""
+    awards = []
+    for text in text_nodes:
+        if len(text) > _AWARD_MAX_LEN or len(text.split()) < 3:
+            continue  # long blurbs and bare labels like "Awards" aren't badges
+        if _AWARD_RE.search(text) and text not in awards:
+            awards.append(text)
+        if len(awards) >= limit:
+            break
+    return awards
 
 
 def _fetch_page(url):
@@ -75,23 +132,30 @@ def _fetch_page(url):
     return None
 
 
-def _lookup_via_cse(bot, query):
-    """Use the bot's existing Google CSE to find the book title."""
+def _lookup_via_cse(bot, book_id):
+    """Use the bot's existing Google CSE to find the book title.
+
+    Only trust a result that actually points at this book's page; otherwise
+    we'd happily post "Sign In" or some other book's title.
+    """
     try:
         cse_id = bot.SECRETS["other"]["google_cse_id"]
-        res = bot.google_search_service.cse().list(q=query, cx=cse_id, num=1).execute()
-        item = res["items"][0]
-        return item.get("title")
+        query = "site:app.thestorygraph.com {0}".format(book_id)
+        res = bot.google_search_service.cse().list(q=query, cx=cse_id, num=5).execute()
+        for item in res.get("items", []):
+            link = (item.get("link") or "").lower()
+            if "/books/{0}".format(book_id.lower()) in link:
+                return item.get("title")
     except Exception as e:
         logger.warning("storygraph: CSE lookup failed: {0}".format(e))
-        return None
+    return None
 
 
 def _clean_title(raw):
     """Storygraph titles usually arrive like 'Title by Author | The StoryGraph'."""
     if not raw:
         return None
-    raw = raw.split("|")[0].strip()
+    raw = _irc_safe(raw.split("|")[0])
     return raw or None
 
 
@@ -119,26 +183,12 @@ def storygraph(bot, line):
         title = _clean_title(parser.title)
         if not title:
             title = _clean_title(parser.meta.get("og:title") or parser.meta.get("twitter:title"))
-        author = parser.meta.get("og:article:author") or parser.meta.get("author")
-        desc = parser.meta.get("og:description") or parser.meta.get("description") or ""
-        # author sometimes shows up in the description, e.g. "by Dan Simmons ..."
-        if not author and desc:
-            m = re.search(r"\bby\s+((?:[A-Z][\w'.\-]+)(?:\s+[A-Z][\w'.\-]+)*)", desc)
-            if m:
-                author = m.group(1).strip()
-
-        # awards: look for award badge text on the page
-        for m in re.finditer(r'(?:award|won|winner|nominee|longlist|shortlist)[^<>]{0,120}', html, re.IGNORECASE):
-            text = re.sub(r"<[^>]+>", " ", m.group(0))
-            text = " ".join(text.split())
-            if text and text not in awards:
-                awards.append(text)
-        awards = awards[:5]
+        author = _irc_safe(parser.meta.get("og:article:author") or parser.meta.get("author"))
+        awards = _find_awards(parser.text_nodes)
 
     if not title:
         # Cloudflare blocked the page; fall back to the search index
-        title = _lookup_via_cse(bot, "site:app.thestorygraph.com {0}".format(book_id))
-        title = _clean_title(title)
+        title = _clean_title(_lookup_via_cse(bot, book_id))
 
     if not title or title.lower() in ("book not found", "page not found", "not found"):
         return  # couldn't resolve anything; stay silent
@@ -147,7 +197,7 @@ def storygraph(bot, line):
     if author:
         parts.append(color("by {0}".format(author), "lightcyan"))
     if awards:
-        award_text = ", ".join(awards) if len(awards) == 1 else "{0} awards/nods".format(len(awards))
+        award_text = _irc_safe(awards[0]) if len(awards) == 1 else "{0} awards/nods".format(len(awards))
         parts.append(color("[{0}]".format(award_text), "orange"))
 
     line.reply(" ".join(parts))
