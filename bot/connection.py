@@ -120,6 +120,26 @@ class Connection(object):
         """
         self.sendraw("KICK %s %s :%s" % (channel, user, reason))
 
+    def invite(self, line):
+        """
+        Handle an INVITE line. If invite autojoin is enabled for this
+        server, join the channel we've been invited to.
+        """
+        logger = logging.getLogger("log")
+        channel = line.text
+        inviter = line.user.nick if line.user.nick else 'unknown'
+        logger.info("Invite received from {0} for {1} on {2}".format(inviter, channel, self))
+        if not channel or not channel.startswith('#'):
+            logger.warning("Unparseable INVITE line: {0}".format(line.raw))
+            return
+        if self.SERVER.INVITE_AUTOJOIN:
+            logger.info("Auto-joining {0} on {1}".format(channel, self))
+            self.join(channel)
+            # remember the channel so we can greet/manage it later
+            self.SERVER.CHANNELS.setdefault(channel, Channel(channel))
+        else:
+            logger.info("Invite autojoin disabled; ignoring invite to {0}".format(channel))
+
     def initialize(self, nickserv_email, nickserv_pass, nick):
         if self.SERVER.NICKSERV:
             self.nickserv_ident(nickserv_pass)
@@ -136,7 +156,7 @@ class Server(object):
     """
     Holds information about each server that Caboose will be connected to
     """
-    def __init__(self, name, host, port, pwd, ssl, nickserv, admins, channels, ignore):
+    def __init__(self, name, host, port, pwd, ssl, nickserv, admins, channels, ignore, invite_autojoin=False):
         self.NAME = name
         self.HOST = host
         self.PORT = port
@@ -146,9 +166,14 @@ class Server(object):
         self.ADMINS = admins
         self.CHANNELS = {}
         self.IGNORE = ignore
+        self.INVITE_AUTOJOIN = invite_autojoin
 
         for channel in channels:
             self.CHANNELS[channel] = Channel(channel)
+
+    def toggle_invite_autojoin(self):
+        self.INVITE_AUTOJOIN = not self.INVITE_AUTOJOIN
+        return self.INVITE_AUTOJOIN
 
     def __str__(self):
         return self.NAME

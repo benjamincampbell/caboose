@@ -78,6 +78,8 @@ class Bot(object):
                     line.conn.initialize(self.NICKSERV_EMAIL, self.NICKSERV_PASS, self.NICK)
                 elif line.type == 'PING':
                     line.conn.pong(line.text)
+                elif line.type == 'INVITE':
+                    line.conn.invite(line)
                 elif line.type == 'PRIVMSG':
                     if line.command:
                         # invoke associated command or error

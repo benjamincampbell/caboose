@@ -2,6 +2,10 @@ import glob
 import os
 import logging
 
+# Global registry populated by reload_responses(); initialized here so
+# response modules can also be imported directly (e.g. in tests).
+responses = {}
+
 class resp(object):
     # basic response object
 
@@ -28,7 +32,6 @@ def response(hostname, **options):
     """
 
     def decorator(function):
-        global responses
         responses[hostname] = resp(function, options)
         return function
     return decorator
@@ -43,5 +46,11 @@ def reload_responses():
     for source in response_files:
         logging.info("Loading {0}".format(source))
         with open(source, 'r') as f:
-            exec(compile(f.read(), source, "exec"))
+            code = compile(f.read(), source, "exec")
+        # Give each response file its own module-style namespace. Exec'ing
+        # inside this function without one would put the file's top-level
+        # imports and helpers into a throwaway locals dict, so handlers
+        # would hit NameError when they look them up at call time.
+        name = "responses." + os.path.splitext(os.path.basename(source))[0]
+        exec(code, {"__name__": name, "__file__": source, "__builtins__": __builtins__})
     return responses
