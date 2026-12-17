@@ -82,6 +82,17 @@ class TestIrcLineParsing(unittest.TestCase):
         
         self.assertEqual(joined2, [])
         
+    def test_server_toggle_invite_autojoin(self):
+        server = Server('test', host='irc.example.com', port=6667, pwd=None,
+                        ssl=False, nickserv=False, admins=[], channels=[],
+                        ignore=[])
+        self.assertEqual(server.INVITE_AUTOJOIN, False)
+        
+        self.assertEqual(server.toggle_invite_autojoin(), True)
+        self.assertEqual(server.INVITE_AUTOJOIN, True)
+        self.assertEqual(server.toggle_invite_autojoin(), False)
+        self.assertEqual(server.INVITE_AUTOJOIN, False)
+        
 class TestReadingConfig(unittest.TestCase):
     def test_reading_correct_yaml(self):
         f = """
