@@ -2,6 +2,10 @@ import glob
 import os
 import logging
 
+# Global registry populated by reload_responses(); initialized here so
+# response modules can also be imported directly (e.g. in tests).
+responses = {}
+
 class resp(object):
     # basic response object
 
@@ -28,7 +32,6 @@ def response(hostname, **options):
     """
 
     def decorator(function):
-        global responses
         responses[hostname] = resp(function, options)
         return function
     return decorator
