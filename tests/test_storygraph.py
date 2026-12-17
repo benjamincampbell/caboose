@@ -77,8 +77,12 @@ class TestExtractBookId(unittest.TestCase):
     def test_books_path(self):
         self.assertEqual(sg._extract_book_id("/books/" + BOOK_ID), BOOK_ID)
 
-    def test_review_path(self):
-        self.assertEqual(sg._extract_book_id("/review/" + BOOK_ID), BOOK_ID)
+    def test_review_path_is_not_a_book(self):
+        # the UUID in /review/<uuid> is the review's id, not the book's
+        self.assertIsNone(sg._extract_book_id("/review/" + BOOK_ID))
+
+    def test_singular_book_path(self):
+        self.assertEqual(sg._extract_book_id("/book/" + BOOK_ID), BOOK_ID)
 
     def test_query_param(self):
         self.assertEqual(sg._extract_book_id("/search?book_id=" + BOOK_ID), BOOK_ID)
@@ -95,6 +99,23 @@ class TestExtractBookId(unittest.TestCase):
 
 
 class TestMetaParser(unittest.TestCase):
+    def test_ignores_svg_titles(self):
+        p = sg._MetaParser()
+        p.feed("<html><head><title>Kindred by Octavia Butler</title></head>"
+               "<body><svg><title>Search</title></svg><svg><title>Menu</title></svg></body></html>")
+        self.assertEqual(p.title, "Kindred by Octavia Butler")
+
+    def test_only_first_title(self):
+        p = sg._MetaParser()
+        p.feed("<title>First</title><title>Second</title>")
+        self.assertEqual(p.title, "First")
+
+    def test_author_meta_captured(self):
+        p = sg._MetaParser()
+        p.feed(META_HTML)
+        self.assertEqual(p.meta.get("author"), "Octavia E. Butler")
+
+
     def test_title_and_meta(self):
         p = sg._MetaParser()
         p.feed(META_HTML)
@@ -107,6 +128,40 @@ class TestMetaParser(unittest.TestCase):
         p.feed("<html></html>")
         self.assertIsNone(p.title)
         self.assertEqual(p.meta, {})
+
+
+class TestFindAwards(unittest.TestCase):
+    def _awards(self, html):
+        p = sg._MetaParser()
+        p.feed(html)
+        return sg._find_awards(p.text_nodes)
+
+    def test_ignores_attributes_scripts_nav_and_meta(self):
+        html = """
+        <html><head><title>Book</title>
+        <meta property="og:description" content="Winner of the Hugo Award">
+        <script>var awardWinner = "won the award";</script></head>
+        <body><nav><a href="/awards">Browse all awards</a></nav>
+        <div class="award-badge" data-award="winner of stuff"></div>
+        <p>Awards</p></body></html>
+        """
+        self.assertEqual(self._awards(html), [])
+
+    def test_ignores_long_blurbs(self):
+        blurb = "She won his heart " + "and then much more happened " * 10
+        self.assertEqual(self._awards("<p>{0}</p>".format(blurb)), [])
+
+    def test_finds_text_badges(self):
+        self.assertEqual(self._awards(AWARD_HTML),
+                         ["Winner of the Hugo Award", "Nominated for the Nebula Award in 1993"])
+
+
+class TestIrcSafe(unittest.TestCase):
+    def test_strips_crlf_and_controls(self):
+        self.assertEqual(sg._irc_safe("Title\r\nJOIN #spam\x00"), "Title JOIN #spam")
+
+    def test_none(self):
+        self.assertIsNone(sg._irc_safe(None))
 
 
 class TestCleanTitle(unittest.TestCase):
@@ -178,7 +233,10 @@ class TestStorygraphResponse(unittest.TestCase):
         self.assertEqual(line.replies, [])
 
     def test_cse_fallback_when_blocked(self):
-        bot = FakeBot(cse_result=[{"title": "Wild Seed | Octavia Butler | StoryGraph"}])
+        bot = FakeBot(cse_result=[{
+            "title": "Wild Seed | Octavia Butler | StoryGraph",
+            "link": "https://app.thestorygraph.com/books/" + BOOK_ID,
+        }])
         line = make_line("/books/" + BOOK_ID)
         with mock.patch.object(sg.requests, "get",
                                return_value=mock.MagicMock(status_code=403, text="Just a moment")):
@@ -195,7 +253,65 @@ class TestStorygraphResponse(unittest.TestCase):
                                return_value=mock.MagicMock(status_code=200, text=AWARD_HTML)):
             sg.storygraph(bot, line)
         self.assertEqual(len(line.replies), 1)
-        self.assertIn("award", line.replies[0].lower())
+        # two real awards; class="award" must not count as a third
+        self.assertIn("[2 awards/nods]", line.replies[0])
+
+    def test_registered_handler_runs_via_reload(self):
+        # Call the handler the way core.py does (through the dict built by
+        # reload_responses), not via the directly-imported module, so
+        # module-level helpers must resolve in the exec'd namespace.
+        bot = FakeBot()
+        line = make_line("/books/" + BOOK_ID)
+        with mock.patch.object(sg.requests, "get",
+                               return_value=mock.MagicMock(status_code=200, text=META_HTML)):
+            self.responses["app.thestorygraph.com"](bot, line)
+        self.assertEqual(len(line.replies), 1)
+        self.assertIn("Kindred", line.replies[0])
+
+    def test_review_link_not_expanded(self):
+        bot = FakeBot()
+        line = make_line("/review/" + BOOK_ID)
+        with mock.patch.object(sg.requests, "get") as get:
+            sg.storygraph(bot, line)
+        self.assertEqual(line.replies, [])
+        get.assert_not_called()
+
+    def test_cse_ignores_unrelated_results(self):
+        bot = FakeBot(cse_result=[
+            {"title": "Sign In | The StoryGraph", "link": "https://app.thestorygraph.com/users/sign_in"},
+            {"title": "Other Book", "link": "https://app.thestorygraph.com/books/" + OTHER_ID},
+        ])
+        line = make_line("/books/" + BOOK_ID)
+        with mock.patch.object(sg.requests, "get",
+                               return_value=mock.MagicMock(status_code=403, text="forbidden")):
+            sg.storygraph(bot, line)
+        self.assertEqual(line.replies, [])
+
+    def test_crlf_in_metadata_stays_one_line(self):
+        html = ("<html><head><title>Evil&#13;&#10;JOIN #spam | The StoryGraph</title>"
+                '<meta name="author" content="X&#13;&#10;PRIVMSG NickServ :hi">'
+                "</head><body></body></html>")
+        bot = FakeBot()
+        line = make_line("/books/" + BOOK_ID)
+        with mock.patch.object(sg.requests, "get",
+                               return_value=mock.MagicMock(status_code=200, text=html)):
+            sg.storygraph(bot, line)
+        self.assertEqual(len(line.replies), 1)
+        self.assertNotIn("\r", line.replies[0])
+        self.assertNotIn("\n", line.replies[0])
+
+    def test_no_author_guess_from_description(self):
+        html = ("<html><head><title>The Odyssey | The StoryGraph</title>"
+                '<meta property="og:description" content="A retelling inspired by Homer, translated by Emily Wilson">'
+                "</head><body></body></html>")
+        bot = FakeBot()
+        line = make_line("/books/" + BOOK_ID)
+        with mock.patch.object(sg.requests, "get",
+                               return_value=mock.MagicMock(status_code=200, text=html)):
+            sg.storygraph(bot, line)
+        self.assertEqual(len(line.replies), 1)
+        self.assertNotIn("by Homer", line.replies[0])
+        self.assertNotIn("by Emily", line.replies[0])
 
     def test_real_line_end_to_end(self):
         # Uses the actual Line class so we know LINK_REGEX parses these URLs
