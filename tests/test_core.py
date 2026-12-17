@@ -78,7 +78,7 @@ servers:
           - "#caboose"
         ignore: []
           """
-        cfg = yaml.load(f)
+        cfg = yaml.load(f, Loader=yaml.SafeLoader)
         connections = {}
         
         nick = cfg['settings']['nick']
