@@ -48,6 +48,40 @@ class TestIrcLineParsing(unittest.TestCase):
         
         self.assertEqual(l.type, 'MODE')
         
+    def test_invite(self):
+        l = Line('dummy conn', ':friend!friend@example.com INVITE caboose :#caboose')
+        l.parse_line('!')
+        
+        self.assertEqual(l.type, 'INVITE')
+        self.assertEqual(l.user.nick, 'friend')
+        self.assertEqual(l.text, '#caboose')
+        
+    def test_connection_invite_autojoin(self):
+        from bot.line import Line
+        settings = dict(host='irc.example.com', port=6667, pwd=None, ssl=False,
+                        nickserv=False, admins=[], channels=[], ignore=[],
+                        invite_autojoin=True)
+        conn = Connection('test', settings)
+        joined = []
+        conn.join = lambda chan: joined.append(chan)
+        
+        l = Line(conn, ':friend!friend@example.com INVITE caboose :#caboose')
+        l.parse_line('!')
+        conn.invite(l)
+        
+        self.assertEqual(joined, ['#caboose'])
+        self.assertIn('#caboose', conn.SERVER.CHANNELS)
+        
+        # With autojoin disabled, we should not join
+        conn2 = Connection('test2', dict(settings, invite_autojoin=False))
+        joined2 = []
+        conn2.join = lambda chan: joined2.append(chan)
+        l2 = Line(conn2, ':friend!friend@example.com INVITE caboose :#caboose')
+        l2.parse_line('!')
+        conn2.invite(l2)
+        
+        self.assertEqual(joined2, [])
+        
 class TestReadingConfig(unittest.TestCase):
     def test_reading_correct_yaml(self):
         f = """

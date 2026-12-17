@@ -29,3 +29,8 @@ def toggle(bot, line):
                     line.conn.privmsg(line.args[0], "Auto-voice enabled for channel {}".format(line.args[0]))
                 else:
                     line.conn.privmsg(line.args[0], "Auto-voice disabled for channel {}".format(line.args[0]))
+            elif line.text == 'inviteautojoin':
+                if line.conn.SERVER.toggle_invite_autojoin():
+                    line.conn.privmsg(line.args[0], "Invite auto-join enabled for server {}".format(line.conn.SERVER.NAME))
+                else:
+                    line.conn.privmsg(line.args[0], "Invite auto-join disabled for server {}".format(line.conn.SERVER.NAME))
